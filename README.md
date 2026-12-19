@@ -3,6 +3,8 @@
 A tiny 3D spinning, barking, chonky mini dachshund that lives in your terminal.
 Built in Rust with [ratatui](https://ratatui.rs) and SDF raymarching.
 
+![dog spinning and barking in the terminal](assets/demo.gif)
+
 - **4 render modes:** Braille dot-field (`dots`), animated wave `signal` field, `blocks` (half-blocks), and classic `ascii`
 - **7 color palettes:** `red`, `cyan`, `green`, `amber`, `pink`, `violet`, `white`
 - **Barking animation:** double-woof with wagging tail, hopping body, flaring floppy ears, peeking tongue, and a compact `woof!` / `arf!`
