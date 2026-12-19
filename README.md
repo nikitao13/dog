@@ -26,12 +26,12 @@ Building from source avoids downloading prebuilt binaries and automatically puts
 
 ### Scoop (Windows)
 
-A ready-to-use Scoop manifest is included at [`scoop/dog.json`](scoop/dog.json). Once published in a Scoop bucket (`nikitao13/scoop-bucket`), users can install and add `dog` to `PATH` with:
-
 ```powershell
 scoop bucket add nikitao13 https://github.com/nikitao13/scoop-bucket
-scoop install dog
+scoop install nikitao13/dog
 ```
+
+*(Include the `nikitao13/` prefix — Scoop's default `main` bucket already contains a different `dog` DNS client.)*
 
 ### Prebuilt binaries
 
