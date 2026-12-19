@@ -1,12 +1,12 @@
 {
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "A tiny 3D spinning, barking, chonky mini dachshund that lives in your terminal.",
   "homepage": "https://github.com/nikitao13/dog",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/nikitao13/dog/releases/download/v0.2.0/dog-v0.2.0-x86_64-pc-windows-msvc.zip",
-      "hash": "cc6808b2e66517ce0d5ac557d721bfd13d8a1d317aca9aa33165621c79de1ff2"
+      "url": "https://github.com/nikitao13/dog/releases/download/v0.2.1/dog-v0.2.1-x86_64-pc-windows-msvc.zip",
+      "hash": "595f92ae8a228004162c9145d89c23647137c84f67f7a01b2b8c329dd2533bce"
     }
   },
   "bin": "dog.exe",
