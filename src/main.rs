@@ -2130,13 +2130,13 @@ fn render_bark_bubble(frame: &PreparedFrame, area: Rect, buf: &mut Buffer) {
     };
 
     let cell_scale = framing_scale(area.width as f32 / CELL_ASPECT, area.height as f32);
-    let lines: &[&str] = if cell_scale >= 84.0 && area.width >= 30 && area.height >= 16 {
+    let lines: &[&str] = if cell_scale >= 56.0 && area.width >= 30 && area.height >= 16 {
         if bark.text_index == 0 {
             WOOF_LG
         } else {
             ARF_LG
         }
-    } else if cell_scale >= 48.0 && area.width >= 24 && area.height >= 12 {
+    } else if cell_scale >= 34.0 && area.width >= 24 && area.height >= 12 {
         if bark.text_index == 0 {
             WOOF_MED
         } else {
