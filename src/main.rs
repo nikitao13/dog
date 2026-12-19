@@ -3,7 +3,7 @@ use std::fmt::Write as FmtWrite;
 use std::io::{self, Write};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -855,10 +855,11 @@ impl PreparedFrame {
             let p = self.ro.add(rd.mul(t));
             let d = self.eval_dist(p);
             let cone_r = t * cone_slope + 0.015;
-            if d <= cone_r {
+            let step = d - cone_r;
+            if step <= 0.02 {
                 return Some((t, t_far));
             }
-            t += d - cone_r;
+            t += step;
             if t > t_far {
                 return None;
             }
@@ -1018,6 +1019,36 @@ struct OutCell {
     bold: bool,
 }
 
+/// Pass-1 coarse cell-center ray result for 2-pass adaptive Braille rendering.
+#[derive(Clone, Copy)]
+struct CoarseCell {
+    /// `< 0.0` means cone march proved all 8 subpixels miss; `>= 0.0` is safe subpixel start depth.
+    t_safe: f32,
+    t_far: f32,
+    hit_t: f32,
+    hit_p: Vec3,
+    mat: Material,
+    center_hit: bool,
+}
+
+impl CoarseCell {
+    const MISS: Self = Self {
+        t_safe: -1.0,
+        t_far: 0.0,
+        hit_t: 0.0,
+        hit_p: Vec3::new(0.0, 0.0, 0.0),
+        mat: Material::Body,
+        center_hit: false,
+    };
+}
+
+#[derive(Clone, Copy)]
+enum PoolPhase {
+    Direct,
+    BrailleCoarse,
+    BrailleFine,
+}
+
 #[derive(Clone, Copy)]
 struct RenderJob {
     frame: PreparedFrame,
@@ -1028,6 +1059,308 @@ struct RenderJob {
     mode: RenderMode,
     bbox: ScreenBBox,
     row_end: u16,
+    phase: PoolPhase,
+}
+
+/// Pass 1 of adaptive Braille: trace 1 cone-marched center ray per cell inside `bbox`.
+#[inline(always)]
+fn render_braille_coarse_row(job: &RenderJob, row: u16, out: &mut Vec<CoarseCell>) {
+    let area = job.area;
+    let frame = &job.frame;
+    let sub_w = area.width as f32 * 2.0;
+    let sub_h = area.height as f32 * 4.0;
+    let scale = framing_scale(sub_w, sub_h);
+    let inv_half_scale = 2.0 / scale;
+    let half_w = sub_w * 0.5;
+    let half_h = sub_h * 0.5;
+    let cone_slope = (10.0_f32.sqrt() / (scale * CAM_FOV)) * 1.15;
+
+    let py0 = row as usize * 4;
+    let v_center = (half_h - (py0 as f32 + 2.0)) * inv_half_scale;
+
+    for col in job.bbox.col_start..job.bbox.col_end {
+        let px0 = col as usize * 2;
+        let u_center = ((px0 as f32 + 1.0) - half_w) * inv_half_scale;
+        let rd = frame.ray_dir(u_center, v_center);
+        let Some((mut t, t_far)) = frame.intersect_box(rd, frame.cone_aabb_min, frame.cone_aabb_max)
+        else {
+            out.push(CoarseCell::MISS);
+            continue;
+        };
+
+        let mut t_safe = t;
+        let mut exited = false;
+        for _ in 0..32 {
+            let p = frame.ro.add(rd.mul(t));
+            let d = frame.eval_dist(p);
+            let cone_r = t * cone_slope + 0.015;
+            let step = d - cone_r;
+            if step <= 0.02 {
+                t_safe = t;
+                break;
+            }
+            t += step;
+            t_safe = t;
+            if t > t_far {
+                exited = true;
+                break;
+            }
+        }
+
+        if exited {
+            out.push(CoarseCell::MISS);
+            continue;
+        }
+
+        // Continue marching this same center ray to classify solid interior cells
+        let mut hit_t = 0.0_f32;
+        let mut hit_p = Vec3::new(0.0, 0.0, 0.0);
+        let mut mat = Material::Body;
+        let mut center_hit = false;
+        for _ in 0..32 {
+            let p = frame.ro.add(rd.mul(t));
+            let d = frame.eval_dist(p);
+            if d < 0.011 {
+                hit_t = t;
+                hit_p = p;
+                mat = frame.classify_mat(p, d);
+                center_hit = true;
+                break;
+            }
+            t += d;
+            if t > t_far {
+                break;
+            }
+        }
+
+        out.push(CoarseCell {
+            t_safe,
+            t_far,
+            hit_t,
+            hit_p,
+            mat,
+            center_hit,
+        });
+    }
+}
+
+/// Pass 2 of adaptive Braille:
+/// - Empty cells (`t_safe < 0`): 0 rays
+/// - Solid interior body cells (3x3 neighborhood all smooth `Material::Body`): 0 extra rays, 1 normal
+/// - Silhouette edges, seams, eyes, nose, tongue: full 8-subpixel march warm-started at `t_safe`
+#[inline(always)]
+fn render_braille_fine_row(
+    job: &RenderJob,
+    row: u16,
+    coarse: &[CoarseCell],
+    out: &mut Vec<OutCell>,
+) {
+    let area = job.area;
+    let frame = &job.frame;
+    let bbox = job.bbox;
+    let cols = (bbox.col_end - bbox.col_start) as usize;
+    let rows = (bbox.row_end - bbox.row_start) as usize;
+    let local_r = (row - bbox.row_start) as usize;
+    let row_base_idx =
+        ((area.y + row - job.buf_y) as usize) * (job.buf_width as usize) + (area.x - job.buf_x) as usize;
+
+    let sub_w = area.width as f32 * 2.0;
+    let sub_h = area.height as f32 * 4.0;
+    let scale = framing_scale(sub_w, sub_h);
+    let inv_half_scale = 2.0 / scale;
+    let half_w = sub_w * 0.5;
+    let half_h = sub_h * 0.5;
+
+    let py0 = row as usize * 4;
+    let v_sub = [
+        (half_h - (py0 as f32 + 0.5)) * inv_half_scale,
+        (half_h - (py0 as f32 + 1.5)) * inv_half_scale,
+        (half_h - (py0 as f32 + 2.5)) * inv_half_scale,
+        (half_h - (py0 as f32 + 3.5)) * inv_half_scale,
+    ];
+
+    let has_v_neighbors = local_r > 0 && local_r + 1 < rows;
+
+    for local_c in 0..cols {
+        let cell = coarse[local_r * cols + local_c];
+        if cell.t_safe < 0.0 {
+            continue;
+        }
+
+        let col = bbox.col_start + local_c as u16;
+        let px0 = col as usize * 2;
+
+        // Check if this cell is solidly inside a smooth body patch (all 8 neighbors hit smooth Body)
+        let is_solid_interior = cell.center_hit
+            && cell.mat == Material::Body
+            && has_v_neighbors
+            && local_c > 0
+            && local_c + 1 < cols
+            && {
+                let t0 = cell.hit_t;
+                let mut ok = true;
+                'nbr: for dr in [local_r - 1, local_r, local_r + 1] {
+                    let base = dr * cols;
+                    for dc in [local_c - 1, local_c, local_c + 1] {
+                        let n = coarse[base + dc];
+                        if !n.center_hit
+                            || n.mat != Material::Body
+                            || (n.hit_t - t0).abs() >= 0.08
+                        {
+                            ok = false;
+                            break 'nbr;
+                        }
+                    }
+                }
+                ok
+            };
+
+        if is_solid_interior {
+            let s = frame.shade_hit(cell.hit_p, Material::Body);
+            let dot_lum = (s.lum * 0.92 + 0.16).clamp(0.0, 1.0);
+            let mut mask: u32 = 0;
+            for sy in 0..4usize {
+                let bayer_row = &BAYER_4X4[(py0 + sy) & 3];
+                if dot_lum > bayer_row[px0 & 3] {
+                    mask |= BRAILLE_BITS[sy][0];
+                }
+                if dot_lum > bayer_row[(px0 + 1) & 3] {
+                    mask |= BRAILLE_BITS[sy][1];
+                }
+            }
+            if mask != 0 {
+                let ch = char::from_u32(0x2800 + mask).unwrap_or(' ');
+                out.push(OutCell {
+                    idx: (row_base_idx + col as usize) as u32,
+                    ch,
+                    fg: quantize_rgb(s.r, s.g, s.b),
+                    bg: Color::Reset,
+                    bold: s.bold,
+                });
+            }
+            continue;
+        }
+
+        // Edge, silhouette, depth seam, or facial feature cell: full 8-subpixel precision
+        let u_sub = [
+            ((px0 as f32 + 0.5) - half_w) * inv_half_scale,
+            ((px0 as f32 + 1.5) - half_w) * inv_half_scale,
+        ];
+
+        let mut hits: [Option<(Vec3, Material)>; 8] = [None; 8];
+        let mut total_hits: u32 = 0;
+        let mut eye_hits: u32 = 0;
+        let mut all_body = true;
+        let mut t_min = f32::INFINITY;
+        let mut t_max = f32::NEG_INFINITY;
+        let mut p_sum = Vec3::new(0.0, 0.0, 0.0);
+
+        for (sy, &v) in v_sub.iter().enumerate() {
+            for (sx, &u) in u_sub.iter().enumerate() {
+                if let Some((t, p, mat)) = frame.march_range(u, v, cell.t_safe, cell.t_far) {
+                    let idx = sy * 2 + sx;
+                    hits[idx] = Some((p, mat));
+                    total_hits += 1;
+                    if mat == Material::Eye {
+                        eye_hits += 1;
+                        all_body = false;
+                    } else {
+                        if mat != Material::Body {
+                            all_body = false;
+                        }
+                        t_min = t_min.min(t);
+                        t_max = t_max.max(t);
+                        p_sum = p_sum.add(p);
+                    }
+                }
+            }
+        }
+
+        if total_hits == 0 {
+            continue;
+        }
+
+        if eye_hits > 0 && eye_hits * 2 >= total_hits {
+            out.push(OutCell {
+                idx: (row_base_idx + col as usize) as u32,
+                ch: '⣿',
+                fg: Color::Rgb(8, 8, 10),
+                bg: Color::Reset,
+                bold: false,
+            });
+            continue;
+        }
+
+        if all_body && (t_max - t_min) < 0.06 {
+            let inv_n = 1.0 / total_hits as f32;
+            let s = frame.shade_hit(p_sum.mul(inv_n), Material::Body);
+            let dot_lum = (s.lum * 0.92 + 0.16).clamp(0.0, 1.0);
+            let mut mask: u32 = 0;
+            for sy in 0..4usize {
+                let bayer_row = &BAYER_4X4[(py0 + sy) & 3];
+                for sx in 0..2usize {
+                    if hits[sy * 2 + sx].is_some() && dot_lum > bayer_row[(px0 + sx) & 3] {
+                        mask |= BRAILLE_BITS[sy][sx];
+                    }
+                }
+            }
+            if mask != 0 {
+                let ch = char::from_u32(0x2800 + mask).unwrap_or(' ');
+                out.push(OutCell {
+                    idx: (row_base_idx + col as usize) as u32,
+                    ch,
+                    fg: quantize_rgb(s.r, s.g, s.b),
+                    bg: Color::Reset,
+                    bold: s.bold,
+                });
+            }
+        } else {
+            let mut mask: u32 = 0;
+            let mut r_sum: u32 = 0;
+            let mut g_sum: u32 = 0;
+            let mut b_sum: u32 = 0;
+            let mut hit_count: u32 = 0;
+            let mut any_bold = false;
+
+            for sy in 0..4usize {
+                let bayer_row = &BAYER_4X4[(py0 + sy) & 3];
+                for sx in 0..2usize {
+                    let Some((p, mat)) = hits[sy * 2 + sx] else {
+                        continue;
+                    };
+                    if mat == Material::Eye {
+                        continue;
+                    }
+                    let s = frame.shade_hit(p, mat);
+                    let dot_lum = (s.lum * 0.92 + 0.16).clamp(0.0, 1.0);
+                    if dot_lum > bayer_row[(px0 + sx) & 3] {
+                        mask |= BRAILLE_BITS[sy][sx];
+                        r_sum += s.r as u32;
+                        g_sum += s.g as u32;
+                        b_sum += s.b as u32;
+                        hit_count += 1;
+                        any_bold |= s.bold;
+                    }
+                }
+            }
+
+            if mask != 0 && hit_count > 0 {
+                let ch = char::from_u32(0x2800 + mask).unwrap_or(' ');
+                let fg = quantize_rgb(
+                    (r_sum / hit_count) as u8,
+                    (g_sum / hit_count) as u8,
+                    (b_sum / hit_count) as u8,
+                );
+                out.push(OutCell {
+                    idx: (row_base_idx + col as usize) as u32,
+                    ch,
+                    fg,
+                    bg: Color::Reset,
+                    bold: any_bold,
+                });
+            }
+        }
+    }
 }
 
 #[inline(always)]
@@ -1048,6 +1381,14 @@ fn render_row(job: &RenderJob, row: u16, out: &mut Vec<OutCell>) {
             // Half-diagonal in (u,v) from cell center to furthest Braille subpixel center:
             // sqrt((0.5 * du)^2 + (1.5 * dv)^2) = sqrt(10) / scale
             let cone_slope = (10.0_f32.sqrt() / (scale * CAM_FOV)) * 1.15;
+            let use_cone = scale >= 95.0;
+
+            // On smaller terminals where Braille dots are large relative to the dog, gently raise
+            // the Bayer dot-density floor so shadowed areas stay solid and readable without black
+            // gaps, while smoothly fading to the exact 0.16 halftone floor on large terminals.
+            let small_boost = ((220.0 - scale) / 140.0).clamp(0.0, 1.0);
+            let dot_floor = 0.16 + small_boost * 0.26;
+            let dot_scale = 1.08 - dot_floor;
 
             let py0 = row as usize * 4;
             let v_center = (half_h - (py0 as f32 + 2.0)) * inv_half_scale;
@@ -1060,10 +1401,14 @@ fn render_row(job: &RenderJob, row: u16, out: &mut Vec<OutCell>) {
 
             for col in job.bbox.col_start..job.bbox.col_end {
                 let px0 = col as usize * 2;
-                let u_center = ((px0 as f32 + 1.0) - half_w) * inv_half_scale;
-                let Some((t_safe, t_far)) = frame.cone_march_cell(u_center, v_center, cone_slope)
-                else {
-                    continue;
+                let cone_range = if use_cone {
+                    let u_center = ((px0 as f32 + 1.0) - half_w) * inv_half_scale;
+                    let Some(range) = frame.cone_march_cell(u_center, v_center, cone_slope) else {
+                        continue;
+                    };
+                    Some(range)
+                } else {
+                    None
                 };
 
                 let u_sub = [
@@ -1071,38 +1416,43 @@ fn render_row(job: &RenderJob, row: u16, out: &mut Vec<OutCell>) {
                     ((px0 as f32 + 1.5) - half_w) * inv_half_scale,
                 ];
 
-                // First march all 8 subpixels (exact 2x4 silhouette, no normal evals yet)
-                let mut hits: [Option<(Vec3, Material)>; 8] = [None; 8];
-                let mut total_hits: u32 = 0;
+                // Full exact per-subpixel shading for crisp small/medium terminal detail
+                let mut mask: u32 = 0;
+                let mut r_sum: u32 = 0;
+                let mut g_sum: u32 = 0;
+                let mut b_sum: u32 = 0;
+                let mut hit_count: u32 = 0;
+                let mut any_bold = false;
                 let mut eye_hits: u32 = 0;
-                let mut all_body = true;
-                let mut t_min = f32::INFINITY;
-                let mut t_max = f32::NEG_INFINITY;
-                let mut p_sum = Vec3::new(0.0, 0.0, 0.0);
+                let mut total_hits: u32 = 0;
 
                 for (sy, &v) in v_sub.iter().enumerate() {
+                    let bayer_row = &BAYER_4X4[(py0 + sy) & 3];
                     for (sx, &u) in u_sub.iter().enumerate() {
-                        if let Some((t, p, mat)) = frame.march_range(u, v, t_safe, t_far) {
-                            let idx = sy * 2 + sx;
-                            hits[idx] = Some((p, mat));
+                        let sample = if let Some((t_safe, t_far)) = cone_range {
+                            frame
+                                .march_range(u, v, t_safe, t_far)
+                                .map(|(_, p, mat)| frame.shade_hit(p, mat))
+                        } else {
+                            frame.shade_ray(u, v)
+                        };
+                        if let Some(s) = sample {
                             total_hits += 1;
-                            if mat == Material::Eye {
+                            if s.mat == Material::Eye {
                                 eye_hits += 1;
-                                all_body = false;
-                            } else {
-                                if mat != Material::Body {
-                                    all_body = false;
-                                }
-                                t_min = t_min.min(t);
-                                t_max = t_max.max(t);
-                                p_sum = p_sum.add(p);
+                                continue;
+                            }
+                            let dot_lum = (s.lum * dot_scale + dot_floor).clamp(0.0, 1.0);
+                            if dot_lum > bayer_row[(px0 + sx) & 3] {
+                                mask |= BRAILLE_BITS[sy][sx];
+                                r_sum += s.r as u32;
+                                g_sum += s.g as u32;
+                                b_sum += s.b as u32;
+                                hit_count += 1;
+                                any_bold |= s.bold;
                             }
                         }
                     }
-                }
-
-                if total_hits == 0 {
-                    continue;
                 }
 
                 if eye_hits > 0 && eye_hits * 2 >= total_hits {
@@ -1113,83 +1463,20 @@ fn render_row(job: &RenderJob, row: u16, out: &mut Vec<OutCell>) {
                         bg: Color::Reset,
                         bold: false,
                     });
-                    continue;
-                }
-
-                // On smooth interior body patches (same surface, no depth jump, no nose/tongue/eye),
-                // compute normal & lighting ONCE at the centroid instead of 8 times.
-                if all_body && (t_max - t_min) < 0.06 {
-                    let inv_n = 1.0 / total_hits as f32;
-                    let s = frame.shade_hit(p_sum.mul(inv_n), Material::Body);
-                    let dot_lum = (s.lum * 0.92 + 0.16).clamp(0.0, 1.0);
-                    let mut mask: u32 = 0;
-                    for sy in 0..4usize {
-                        let py = py0 + sy;
-                        let bayer_row = &BAYER_4X4[py & 3];
-                        for sx in 0..2usize {
-                            if hits[sy * 2 + sx].is_some() && dot_lum > bayer_row[(px0 + sx) & 3] {
-                                mask |= BRAILLE_BITS[sy][sx];
-                            }
-                        }
-                    }
-                    if mask != 0 {
-                        let ch = char::from_u32(0x2800 + mask).unwrap_or(' ');
-                        out.push(OutCell {
-                            idx: (row_base_idx + col as usize) as u32,
-                            ch,
-                            fg: quantize_rgb(s.r, s.g, s.b),
-                            bg: Color::Reset,
-                            bold: s.bold,
-                        });
-                    }
-                } else {
-                    // Full per-subpixel shading at overlapping edges, nose, tongue, or eye borders
-                    let mut mask: u32 = 0;
-                    let mut r_sum: u32 = 0;
-                    let mut g_sum: u32 = 0;
-                    let mut b_sum: u32 = 0;
-                    let mut hit_count: u32 = 0;
-                    let mut any_bold = false;
-
-                    for sy in 0..4usize {
-                        let py = py0 + sy;
-                        let bayer_row = &BAYER_4X4[py & 3];
-                        for sx in 0..2usize {
-                            let Some((p, mat)) = hits[sy * 2 + sx] else {
-                                continue;
-                            };
-                            if mat == Material::Eye {
-                                continue;
-                            }
-                            let s = frame.shade_hit(p, mat);
-                            let threshold = bayer_row[(px0 + sx) & 3];
-                            let dot_lum = (s.lum * 0.92 + 0.16).clamp(0.0, 1.0);
-                            if dot_lum > threshold {
-                                mask |= BRAILLE_BITS[sy][sx];
-                                r_sum += s.r as u32;
-                                g_sum += s.g as u32;
-                                b_sum += s.b as u32;
-                                hit_count += 1;
-                                any_bold |= s.bold;
-                            }
-                        }
-                    }
-
-                    if mask != 0 && hit_count > 0 {
-                        let ch = char::from_u32(0x2800 + mask).unwrap_or(' ');
-                        let fg = quantize_rgb(
-                            (r_sum / hit_count) as u8,
-                            (g_sum / hit_count) as u8,
-                            (b_sum / hit_count) as u8,
-                        );
-                        out.push(OutCell {
-                            idx: (row_base_idx + col as usize) as u32,
-                            ch,
-                            fg,
-                            bg: Color::Reset,
-                            bold: any_bold,
-                        });
-                    }
+                } else if mask != 0 && hit_count > 0 {
+                    let ch = char::from_u32(0x2800 + mask).unwrap_or(' ');
+                    let fg = Color::Rgb(
+                        (r_sum / hit_count) as u8,
+                        (g_sum / hit_count) as u8,
+                        (b_sum / hit_count) as u8,
+                    );
+                    out.push(OutCell {
+                        idx: (row_base_idx + col as usize) as u32,
+                        ch,
+                        fg,
+                        bg: Color::Reset,
+                        bold: any_bold,
+                    });
                 }
             }
         }
@@ -1384,6 +1671,11 @@ fn apply_out_cells(buf: &mut Buffer, cells: &[OutCell]) {
     }
 }
 
+struct CoarseChunk {
+    row_offsets: Vec<usize>,
+    cells: Vec<CoarseCell>,
+}
+
 struct PoolState {
     generation: u64,
     shutdown: bool,
@@ -1397,6 +1689,8 @@ struct PoolShared {
     done_cv: Condvar,
     next_row: AtomicUsize,
     slots: Vec<Mutex<Vec<OutCell>>>,
+    coarse_slots: Vec<Mutex<CoarseChunk>>,
+    coarse_grid: RwLock<Vec<CoarseCell>>,
 }
 
 /// Safe, zero-dependency persistent worker thread pool with dynamic row-stealing
@@ -1405,6 +1699,7 @@ struct RenderPool {
     shared: Arc<PoolShared>,
     workers: Vec<JoinHandle<()>>,
     main_out: Vec<OutCell>,
+    main_coarse: CoarseChunk,
     hint_buf: String,
 }
 
@@ -1426,8 +1721,13 @@ impl RenderPool {
         let num_workers = total_threads.saturating_sub(1);
 
         let mut slots = Vec::with_capacity(num_workers);
+        let mut coarse_slots = Vec::with_capacity(num_workers);
         for _ in 0..num_workers {
             slots.push(Mutex::new(Vec::with_capacity(2048)));
+            coarse_slots.push(Mutex::new(CoarseChunk {
+                row_offsets: Vec::with_capacity(32),
+                cells: Vec::with_capacity(2048),
+            }));
         }
 
         let shared = Arc::new(PoolShared {
@@ -1441,6 +1741,8 @@ impl RenderPool {
             done_cv: Condvar::new(),
             next_row: AtomicUsize::new(0),
             slots,
+            coarse_slots,
+            coarse_grid: RwLock::new(Vec::with_capacity(16384)),
         });
 
         let mut workers = Vec::with_capacity(num_workers);
@@ -1449,6 +1751,10 @@ impl RenderPool {
             let handle = thread::spawn(move || {
                 let mut seen_gen = 0u64;
                 let mut local_out = Vec::<OutCell>::with_capacity(2048);
+                let mut local_coarse = CoarseChunk {
+                    row_offsets: Vec::with_capacity(32),
+                    cells: Vec::with_capacity(2048),
+                };
 
                 loop {
                     let job = {
@@ -1463,19 +1769,48 @@ impl RenderPool {
                         guard.job.unwrap()
                     };
 
-                    local_out.clear();
                     let row_end = job.row_end as usize;
-                    loop {
-                        let r = shared_ref.next_row.fetch_add(1, Ordering::Relaxed);
-                        if r >= row_end {
-                            break;
+                    match job.phase {
+                        PoolPhase::Direct => {
+                            local_out.clear();
+                            loop {
+                                let r = shared_ref.next_row.fetch_add(1, Ordering::Relaxed);
+                                if r >= row_end {
+                                    break;
+                                }
+                                render_row(&job, r as u16, &mut local_out);
+                            }
+                            let mut slot = shared_ref.slots[worker_id].lock().unwrap();
+                            std::mem::swap(&mut *slot, &mut local_out);
                         }
-                        render_row(&job, r as u16, &mut local_out);
-                    }
-
-                    {
-                        let mut slot = shared_ref.slots[worker_id].lock().unwrap();
-                        std::mem::swap(&mut *slot, &mut local_out);
+                        PoolPhase::BrailleCoarse => {
+                            local_coarse.row_offsets.clear();
+                            local_coarse.cells.clear();
+                            loop {
+                                let r = shared_ref.next_row.fetch_add(1, Ordering::Relaxed);
+                                if r >= row_end {
+                                    break;
+                                }
+                                local_coarse.row_offsets.push(r - job.bbox.row_start as usize);
+                                render_braille_coarse_row(&job, r as u16, &mut local_coarse.cells);
+                            }
+                            let mut slot = shared_ref.coarse_slots[worker_id].lock().unwrap();
+                            std::mem::swap(&mut *slot, &mut local_coarse);
+                        }
+                        PoolPhase::BrailleFine => {
+                            local_out.clear();
+                            let coarse_guard = shared_ref.coarse_grid.read().unwrap();
+                            loop {
+                                let r = shared_ref.next_row.fetch_add(1, Ordering::Relaxed);
+                                if r >= row_end {
+                                    break;
+                                }
+                                render_braille_fine_row(&job, r as u16, &coarse_guard, &mut local_out);
+                            }
+                            drop(coarse_guard);
+                            let mut slot = shared_ref.slots[worker_id].lock().unwrap();
+                            std::mem::swap(&mut *slot, &mut local_out);
+                        }
                     }
 
                     let mut guard = shared_ref.state.lock().unwrap();
@@ -1492,7 +1827,73 @@ impl RenderPool {
             shared,
             workers,
             main_out: Vec::with_capacity(4096),
+            main_coarse: CoarseChunk {
+                row_offsets: Vec::with_capacity(32),
+                cells: Vec::with_capacity(4096),
+            },
             hint_buf: String::with_capacity(64),
+        }
+    }
+
+    fn dispatch_parallel(&mut self, job: RenderJob, row_start: u16) {
+        let num_workers = self.workers.len();
+        self.shared
+            .next_row
+            .store(row_start as usize, Ordering::Relaxed);
+        {
+            let mut guard = self.shared.state.lock().unwrap();
+            guard.job = Some(job);
+            guard.active_workers = num_workers;
+            guard.generation += 1;
+            self.shared.work_cv.notify_all();
+        }
+
+        // Main thread participates alongside worker threads
+        let end_usize = job.row_end as usize;
+        match job.phase {
+            PoolPhase::Direct => {
+                self.main_out.clear();
+                loop {
+                    let r = self.shared.next_row.fetch_add(1, Ordering::Relaxed);
+                    if r >= end_usize {
+                        break;
+                    }
+                    render_row(&job, r as u16, &mut self.main_out);
+                }
+            }
+            PoolPhase::BrailleCoarse => {
+                self.main_coarse.row_offsets.clear();
+                self.main_coarse.cells.clear();
+                loop {
+                    let r = self.shared.next_row.fetch_add(1, Ordering::Relaxed);
+                    if r >= end_usize {
+                        break;
+                    }
+                    self.main_coarse
+                        .row_offsets
+                        .push(r - job.bbox.row_start as usize);
+                    render_braille_coarse_row(&job, r as u16, &mut self.main_coarse.cells);
+                }
+            }
+            PoolPhase::BrailleFine => {
+                self.main_out.clear();
+                let coarse_guard = self.shared.coarse_grid.read().unwrap();
+                loop {
+                    let r = self.shared.next_row.fetch_add(1, Ordering::Relaxed);
+                    if r >= end_usize {
+                        break;
+                    }
+                    render_braille_fine_row(&job, r as u16, &coarse_guard, &mut self.main_out);
+                }
+            }
+        }
+
+        // Wait for workers to finish
+        {
+            let mut guard = self.shared.state.lock().unwrap();
+            while guard.active_workers > 0 {
+                guard = self.shared.done_cv.wait(guard).unwrap();
+            }
         }
     }
 
@@ -1501,88 +1902,143 @@ impl RenderPool {
             return;
         }
 
+        // Reserve the bottom controls row + 1 guaranteed blank margin row above it
+        // whenever the status hint is shown, so the dog never crowds the controls text.
+        let show_hint = area.height >= 12 && area.width >= 42;
+        let dog_area = if show_hint {
+            Rect {
+                height: area.height.saturating_sub(2),
+                ..area
+            }
+        } else {
+            area
+        };
+
         let frame = PreparedFrame::new(params.yaw, params.anim_t, params.palette);
-        let bbox = frame.screen_bbox(area);
+        let bbox = frame.screen_bbox(dog_area);
         let mode = params.mode;
 
         let (row_start, row_end) = match mode {
-            RenderMode::SignalField => (0u16, area.height),
+            RenderMode::SignalField => (0u16, dog_area.height),
             _ => (bbox.row_start, bbox.row_end),
         };
 
         let active_rows = row_end.saturating_sub(row_start) as usize;
         let active_cols = match mode {
-            RenderMode::SignalField => area.width as usize,
+            RenderMode::SignalField => dog_area.width as usize,
             _ => bbox.col_end.saturating_sub(bbox.col_start) as usize,
         };
         let active_cells = active_rows * active_cols;
 
-        let job = RenderJob {
-            frame,
-            area,
-            buf_width: buf.area.width,
-            buf_x: buf.area.x,
-            buf_y: buf.area.y,
-            mode,
-            bbox,
-            row_end,
-        };
+        let use_two_pass_braille = mode == RenderMode::Braille
+            && dog_area.width >= 140
+            && dog_area.height >= 42
+            && active_cells > 0;
 
         let parallel_threshold = match mode {
             RenderMode::Braille => 256,
             RenderMode::HalfBlock => 512,
             RenderMode::SignalField | RenderMode::Ascii => 800,
         };
+        let use_parallel =
+            !self.workers.is_empty() && active_rows >= 4 && active_cells >= parallel_threshold;
 
-        self.main_out.clear();
+        if use_two_pass_braille {
+            let mut job = RenderJob {
+                frame,
+                area: dog_area,
+                buf_width: buf.area.width,
+                buf_x: buf.area.x,
+                buf_y: buf.area.y,
+                mode,
+                bbox,
+                row_end,
+                phase: PoolPhase::BrailleCoarse,
+            };
 
-        if !self.workers.is_empty() && active_rows >= 4 && active_cells >= parallel_threshold {
-            let num_workers = self.workers.len();
-            self.shared
-                .next_row
-                .store(row_start as usize, Ordering::Relaxed);
-            {
-                let mut guard = self.shared.state.lock().unwrap();
-                guard.job = Some(job);
-                guard.active_workers = num_workers;
-                guard.generation += 1;
-                self.shared.work_cv.notify_all();
-            }
+            if use_parallel {
+                // Pass 1: parallel 1-ray-per-cell coarse pass
+                self.dispatch_parallel(job, row_start);
 
-            // Main thread participates alongside worker threads
-            let end_usize = row_end as usize;
-            loop {
-                let r = self.shared.next_row.fetch_add(1, Ordering::Relaxed);
-                if r >= end_usize {
-                    break;
+                // Assemble flat coarse grid (tiny ~200 KB L2 memcpy)
+                {
+                    let mut grid = self.shared.coarse_grid.write().unwrap();
+                    grid.resize(active_rows * active_cols, CoarseCell::MISS);
+
+                    for (i, &local_r) in self.main_coarse.row_offsets.iter().enumerate() {
+                        let src = &self.main_coarse.cells[i * active_cols..(i + 1) * active_cols];
+                        grid[local_r * active_cols..(local_r + 1) * active_cols]
+                            .copy_from_slice(src);
+                    }
+                    for slot_mutex in &self.shared.coarse_slots {
+                        let mut slot = slot_mutex.lock().unwrap();
+                        for (i, &local_r) in slot.row_offsets.iter().enumerate() {
+                            let src = &slot.cells[i * active_cols..(i + 1) * active_cols];
+                            grid[local_r * active_cols..(local_r + 1) * active_cols]
+                                .copy_from_slice(src);
+                        }
+                        slot.row_offsets.clear();
+                        slot.cells.clear();
+                    }
                 }
-                render_row(&job, r as u16, &mut self.main_out);
-            }
 
-            // Wait for workers to finish
-            {
-                let mut guard = self.shared.state.lock().unwrap();
-                while guard.active_workers > 0 {
-                    guard = self.shared.done_cv.wait(guard).unwrap();
+                // Pass 2: parallel interior fast-path + exact 8-subpixel edge/feature pass
+                job.phase = PoolPhase::BrailleFine;
+                self.dispatch_parallel(job, row_start);
+
+                apply_out_cells(buf, &self.main_out);
+                for slot_mutex in &self.shared.slots {
+                    let mut slot = slot_mutex.lock().unwrap();
+                    apply_out_cells(buf, &slot);
+                    slot.clear();
                 }
-            }
-
-            // Scatter main + worker outputs into ratatui::Buffer
-            apply_out_cells(buf, &self.main_out);
-            for slot_mutex in &self.shared.slots {
-                let mut slot = slot_mutex.lock().unwrap();
-                apply_out_cells(buf, &slot);
-                slot.clear();
+            } else {
+                let mut grid = self.shared.coarse_grid.write().unwrap();
+                grid.clear();
+                grid.reserve(active_rows * active_cols);
+                for r in row_start..row_end {
+                    render_braille_coarse_row(&job, r, &mut grid);
+                }
+                self.main_out.clear();
+                for r in row_start..row_end {
+                    render_braille_fine_row(&job, r, &grid, &mut self.main_out);
+                }
+                apply_out_cells(buf, &self.main_out);
             }
         } else {
-            for r in row_start..row_end {
-                render_row(&job, r, &mut self.main_out);
+            let job = RenderJob {
+                frame,
+                area: dog_area,
+                buf_width: buf.area.width,
+                buf_x: buf.area.x,
+                buf_y: buf.area.y,
+                mode,
+                bbox,
+                row_end,
+                phase: PoolPhase::Direct,
+            };
+
+            if use_parallel {
+                self.dispatch_parallel(job, row_start);
+                apply_out_cells(buf, &self.main_out);
+                for slot_mutex in &self.shared.slots {
+                    let mut slot = slot_mutex.lock().unwrap();
+                    apply_out_cells(buf, &slot);
+                    slot.clear();
+                }
+            } else {
+                self.main_out.clear();
+                for r in row_start..row_end {
+                    render_row(&job, r, &mut self.main_out);
+                }
+                apply_out_cells(buf, &self.main_out);
             }
-            apply_out_cells(buf, &self.main_out);
         }
 
-        render_bark_bubble(&frame, area, buf);
-        self.render_status_hint(area, buf, params.paused, params.mode, params.palette);
+        render_bark_bubble(&frame, dog_area, buf);
+        if show_hint {
+            self.render_status_hint(area, buf, params.paused, params.mode, params.palette);
+        }
     }
 
     fn render_status_hint(
@@ -1638,7 +2094,31 @@ impl Drop for RenderPool {
     }
 }
 
+// Compact 2-row and 3-row half-block pixel fonts for scaling bark text on larger terminals
+// (capped at 3 rows tall so the bark bubble always stays proportional and never dominates).
+const WOOF_MED: &[&str] = &[
+    "█   █ ▄▀▄ ▄▀▄ █▀▀ █",
+    "▀▄▀▄▀ ▀▄▀ ▀▄▀ █▀  ▄",
+];
+const ARF_MED: &[&str] = &[
+    "▄▀▄ █▀▀▄ █▀▀ █",
+    "█▀█ █▀█  █▀  ▄",
+];
+
+const WOOF_LG: &[&str] = &[
+    "█   █ ▄▀▀▄ ▄▀▀▄ █▀▀▀ █",
+    "█ █ █ █  █ █  █ █▀▀  ▀",
+    " ▀ ▀   ▀▀   ▀▀  ▀    ▀",
+];
+const ARF_LG: &[&str] = &[
+    "▄▀▀▄ █▀▀▄ █▀▀▀ █",
+    "█▀▀█ █▀█  █▀▀  ▀",
+    "▀  ▀ ▀  ▀ ▀    ▀",
+];
+
 /// Render a crisp, head-proportioned "woof!" / "arf!" pop near the snout.
+/// Gently scales across 3 discrete tiers (1-row text -> 2-row half-block -> capped 3-row half-block)
+/// so it stays balanced with the dog from tiny corner panes up to 4K terminals.
 fn render_bark_bubble(frame: &PreparedFrame, area: Rect, buf: &mut Buffer) {
     let bark = frame.bark;
     if bark.text_alpha <= 0.08 || area.width < 16 || area.height < 8 {
@@ -1649,23 +2129,50 @@ fn render_bark_bubble(frame: &PreparedFrame, area: Rect, buf: &mut Buffer) {
         return;
     };
 
-    let word = if bark.text_index == 0 {
-        "woof!"
+    let cell_scale = framing_scale(area.width as f32 / CELL_ASPECT, area.height as f32);
+    let lines: &[&str] = if cell_scale >= 84.0 && area.width >= 30 && area.height >= 16 {
+        if bark.text_index == 0 {
+            WOOF_LG
+        } else {
+            ARF_LG
+        }
+    } else if cell_scale >= 48.0 && area.width >= 24 && area.height >= 12 {
+        if bark.text_index == 0 {
+            WOOF_MED
+        } else {
+            ARF_MED
+        }
+    } else if bark.text_index == 0 {
+        &["woof!"]
     } else {
-        "arf!"
+        &["arf!"]
     };
+
     let (r, g, b) = frame.palette.bark_rgb(bark.text_alpha);
     let mut style = Style::default().fg(Color::Rgb(r, g, b));
     if bark.text_alpha > 0.45 {
         style = style.add_modifier(Modifier::BOLD);
     }
 
-    let len = word.len() as u16;
-    let max_x = area.x + area.width.saturating_sub(len + 1);
-    let start_x = ax.saturating_sub(len / 2).clamp(area.x, max_x);
-    let y = ay.clamp(area.y, area.y + area.height.saturating_sub(2));
-    for (i, ch) in word.chars().enumerate() {
-        buf[(start_x + i as u16, y)].set_char(ch).set_style(style);
+    let box_w = lines
+        .iter()
+        .map(|l| l.chars().count())
+        .max()
+        .unwrap_or(0) as u16;
+    let box_h = lines.len() as u16;
+
+    let max_x = area.x + area.width.saturating_sub(box_w + 1);
+    let start_x = ax.saturating_sub(box_w / 2).clamp(area.x, max_x);
+    let max_y = area.y + area.height.saturating_sub(box_h + 1);
+    let start_y = ay.saturating_sub(box_h.saturating_sub(1)).clamp(area.y, max_y);
+
+    for (dy, line) in lines.iter().enumerate() {
+        let y = start_y + dy as u16;
+        for (dx, ch) in line.chars().enumerate() {
+            if ch != ' ' {
+                buf[(start_x + dx as u16, y)].set_char(ch).set_style(style);
+            }
+        }
     }
 }
 
@@ -1993,6 +2500,57 @@ mod tests {
                     mode: RenderMode::Braille,
                     palette: PALETTES[0],
                 },
+            );
+        }
+    }
+
+    #[test]
+    fn bark_text_scales_across_all_tiers() {
+        let mut pool = RenderPool::new();
+        // Verify Tier 1 (80x24), Tier 2 (160x50), Tier 3 (240x70) render both WOOF! and ARF! cleanly
+        for &(w, h) in &[(80u16, 24u16), (160, 50), (240, 70)] {
+            let area = Rect::new(0, 0, w, h);
+            for &anim_t in &[0.38_f32, 0.82_f32] {
+                let mut buf = Buffer::empty(area);
+                pool.render_frame(
+                    area,
+                    &mut buf,
+                    FrameParams {
+                        yaw: 0.55,
+                        anim_t,
+                        paused: false,
+                        mode: RenderMode::Braille,
+                        palette: PALETTES[0],
+                    },
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn small_terminal_keeps_margin_above_controls() {
+        let mut pool = RenderPool::new();
+        for &(w, h) in &[(42u16, 12u16), (60, 14), (80, 24)] {
+            let area = Rect::new(0, 0, w, h);
+            let mut buf = Buffer::empty(area);
+            pool.render_frame(
+                area,
+                &mut buf,
+                FrameParams {
+                    yaw: 0.55,
+                    anim_t: 0.38,
+                    paused: false,
+                    mode: RenderMode::Braille,
+                    palette: PALETTES[0],
+                },
+            );
+            let margin_row = h - 2;
+            let non_empty_on_margin = (0..w)
+                .filter(|&x| buf[(x, margin_row)].symbol() != " ")
+                .count();
+            assert_eq!(
+                non_empty_on_margin, 0,
+                "expected blank margin row above controls at {w}x{h}"
             );
         }
     }
