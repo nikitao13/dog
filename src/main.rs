@@ -93,6 +93,8 @@ struct Palette {
     // Subtle background signal dot color & UI hint color
     field_dim: (u8, u8, u8),
     accent: (u8, u8, u8),
+    // When true, shade the dog body with the multi-stop rainbow gradient
+    rainbow: bool,
 }
 
 const PALETTES: &[Palette] = &[
@@ -103,6 +105,7 @@ const PALETTES: &[Palette] = &[
         hi: (0.0, 45.0, 40.0),
         field_dim: (68, 22, 26),
         accent: (155, 58, 66),
+        rainbow: false,
     },
     Palette {
         name: "cyan",
@@ -111,6 +114,7 @@ const PALETTES: &[Palette] = &[
         hi: (50.0, 20.0, 15.0),
         field_dim: (18, 52, 68),
         accent: (70, 165, 195),
+        rainbow: false,
     },
     Palette {
         name: "green",
@@ -119,6 +123,7 @@ const PALETTES: &[Palette] = &[
         hi: (45.0, 15.0, 30.0),
         field_dim: (20, 62, 34),
         accent: (70, 175, 102),
+        rainbow: false,
     },
     Palette {
         name: "amber",
@@ -127,6 +132,7 @@ const PALETTES: &[Palette] = &[
         hi: (0.0, 35.0, 55.0),
         field_dim: (68, 42, 16),
         accent: (185, 122, 42),
+        rainbow: false,
     },
     Palette {
         name: "pink",
@@ -135,6 +141,7 @@ const PALETTES: &[Palette] = &[
         hi: (0.0, 48.0, 38.0),
         field_dim: (66, 22, 48),
         accent: (188, 82, 140),
+        rainbow: false,
     },
     Palette {
         name: "violet",
@@ -143,6 +150,7 @@ const PALETTES: &[Palette] = &[
         hi: (42.0, 42.0, 0.0),
         field_dim: (42, 24, 72),
         accent: (136, 98, 196),
+        rainbow: false,
     },
     Palette {
         name: "white",
@@ -151,8 +159,43 @@ const PALETTES: &[Palette] = &[
         hi: (15.0, 15.0, 15.0),
         field_dim: (48, 48, 54),
         accent: (148, 148, 158),
+        rainbow: false,
+    },
+    Palette {
+        name: "rainbow",
+        base: (96.0, 96.0, 102.0),
+        span: (154.0, 154.0, 150.0),
+        hi: (15.0, 15.0, 15.0),
+        field_dim: (42, 48, 68),
+        accent: (66, 133, 244),
+        rainbow: true,
     },
 ];
+
+/// Seamless 5-color rainbow loop matching the Antigravity CLI logo palette
+/// (Blue -> Cyan -> Green -> Yellow -> Red -> Blue).
+#[inline(always)]
+fn rainbow_rgb(t: f32, lum: f32, spec: f32) -> (u8, u8, u8) {
+    const STOPS: [(f32, f32, f32); 6] = [
+        (66.0, 133.0, 244.0),  // blue
+        (36.0, 193.0, 224.0),  // cyan
+        (52.0, 168.0, 83.0),   // green
+        (251.0, 188.0, 4.0),   // yellow
+        (234.0, 67.0, 53.0),   // red
+        (66.0, 133.0, 244.0),  // blue (wrap)
+    ];
+    let p = t.rem_euclid(1.0) * 5.0;
+    let idx = (p as usize).min(4);
+    let f = p - idx as f32;
+    let a = STOPS[idx];
+    let b = STOPS[idx + 1];
+    let shade = 0.28 + lum * 0.82;
+    let lift = spec * 65.0;
+    let r = ((a.0 + (b.0 - a.0) * f) * shade + lift).clamp(0.0, 255.0) as u8;
+    let g = ((a.1 + (b.1 - a.1) * f) * shade + lift).clamp(0.0, 255.0) as u8;
+    let bl = ((a.2 + (b.2 - a.2) * f) * shade + lift).clamp(0.0, 255.0) as u8;
+    (r, g, bl)
+}
 
 impl Palette {
     #[inline(always)]
@@ -164,10 +207,24 @@ impl Palette {
         (r, g, b)
     }
 
+    #[inline(always)]
+    fn surface_rgb(self, pos: Vec3, anim_t: f32, lum: f32, spec: f32) -> (u8, u8, u8) {
+        if self.rainbow {
+            let t = pos.x * 0.42 + pos.y * 0.18 + anim_t * 0.08;
+            rainbow_rgb(t, lum, spec)
+        } else {
+            self.body_rgb(lum, spec)
+        }
+    }
+
     #[inline]
     fn bark_rgb(self, alpha: f32) -> (u8, u8, u8) {
         let a = alpha.clamp(0.0, 1.0);
-        self.body_rgb(0.45 + a * 0.55, a * 0.55)
+        if self.rainbow {
+            rainbow_rgb(a * 0.4, 0.55 + a * 0.45, a * 0.55)
+        } else {
+            self.body_rgb(0.45 + a * 0.55, a * 0.55)
+        }
     }
 }
 
@@ -782,7 +839,7 @@ impl PreparedFrame {
 
         let (r, g, b, bold) = match mat {
             Material::Body => {
-                let (r, g, b) = self.palette.body_rgb(lum, spec);
+                let (r, g, b) = self.palette.surface_rgb(hit_p, self.anim_t, lum, spec);
                 (r, g, b, lum > 0.78)
             }
             Material::Nose => {
@@ -1534,7 +1591,7 @@ fn render_row(job: &RenderJob, row: u16, out: &mut Vec<OutCell>) {
                     let (r, g, b) = if s.mat == Material::Tongue || s.mat == Material::Nose {
                         (s.r, s.g, s.b)
                     } else {
-                        frame.palette.body_rgb(intensity, wave * 0.9)
+                        frame.palette.surface_rgb(s.pos, frame.anim_t, intensity, wave * 0.9)
                     };
                     out.push(OutCell {
                         idx: (row_base_idx + col as usize) as u32,
