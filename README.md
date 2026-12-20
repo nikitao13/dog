@@ -6,7 +6,7 @@ Built in Rust with [ratatui](https://ratatui.rs) and SDF raymarching.
 ![dog spinning and barking in the terminal](assets/dog.gif)
 
 - **4 render modes:** Braille dot-field (`dots`), animated wave `signal` field, `blocks` (half-blocks), and classic `ascii`
-- **8 color palettes:** `red`, `cyan`, `green`, `amber`, `pink`, `violet`, `white`, `rainbow`
+- **13 color palettes:** 8 cohesive jewel-toned standards (`coral`, `saffron`, `matcha`, `lagoon`, `cobalt`, `orchid`, `sakura`, `frost`) plus 5 wildcard effects: flowing gradients (`aurora`, `vapor`), a luminance heatmap (`thermal`), iridescent pastel (`soap`), and moving metallic sheen (`chrome`)
 - **Barking animation:** double-woof with wagging tail, hopping body, flaring floppy ears, peeking tongue, and a compact `woof!` / `arf!`
 - **Auto-scales:** works in a tiny corner pane or a full-screen terminal
 

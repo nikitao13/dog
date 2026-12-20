@@ -23,7 +23,7 @@ Hide
 Type ".\target\release\dog.exe"
 Enter
 Sleep 200ms
-Up 4
+Up 6
 Sleep 1.2s
 Show
 
