@@ -7,7 +7,7 @@
 #     -filter_complex "[0:v]trim=start=0.16:end=6.28,setpts=PTS-STARTPTS,setsar=1[main];[0:v]trim=start=6.28:end=6.44,setpts=PTS-STARTPTS,setsar=1[tail];[0:v]trim=start=0:end=0.16,setpts=PTS-STARTPTS,setsar=1[head];[tail][head]xfade=transition=fade:duration=0.16:offset=0,setsar=1[blend];[main][blend]concat=n=2:v=1:a=0,fps=18[out];[out]split[s0][s1];[s0]palettegen=max_colors=64:stats_mode=diff[p];[s1][p]paletteuse=dither=none:diff_mode=rectangle" \
 #     assets/dog.gif
 #
-# Make sure `dog` (v0.2.2+) is installed on your PATH or built at .\target\release\dog.exe.
+# Make sure `dog` (v0.3.0+) is installed on your PATH or built at .\target\release\dog.exe.
 
 Output assets/raw_dots.gif
 
@@ -20,7 +20,7 @@ Set Theme { "name": "Black", "black": "#000000", "red": "#ff5555", "green": "#50
 Set WindowBar Colorful
 
 Hide
-Type ".\target\release\dog.exe"
+Type "./target/release/dog"
 Enter
 Sleep 200ms
 Up 6
